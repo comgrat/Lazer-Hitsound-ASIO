@@ -36,7 +36,9 @@ backend.adapter_failed=[ASIO attach] L’adaptateur managé n’est pas prêt, e
 backend.ready=[ASIO attach] PID={0} est prêt : hook natif et adaptateur de volume d’exécution installés.
 backend.logger_failed=[ASIO log] Impossible d’initialiser la file d’attente des diagnostics en arrière-plan.
 backend.disabled=[FMOD] Backend ASIO désactivé ; repli natif : {0}
-backend.inject_failed=L’injection de la DLL a échoué.
+backend.inject_failed=Impossible de confirmer le chargement de la DLL audio ASIO par le jeu.
+backend.attach_timeout=Le délai de chargement de la DLL audio ASIO a expiré.
+backend.client_exited=Le jeu s’est fermé avant la fin du rattachement ASIO.
 backend.create_failed=Impossible de créer le système FMOD : {0}
 backend.asio_failed=La configuration ASIO a échoué : {0}
 backend.stereo_failed=La configuration de la sortie stéréo a échoué : {0}
@@ -176,7 +178,7 @@ gui.tray_volume_down=Volume −5
 gui.status_waiting_auto=En attente d’osu!lazer
 gui.status_incomplete=Dossier de l’outil incomplet
 gui.watch_auto=Outil ASIO autonome démarré. En attente d’osu!lazer, reconnu à ses fichiers de jeu quel que soit le nom de l’exécutable. Lancez le jeu normalement.
-gui.runtime_wait=Client trouvé : PID={0} ; {1}. Attente de la fin du démarrage de son runtime .NET avant le rattachement…
+gui.runtime_wait=Client détecté, PID={0} ({1}). En attente du chargement de .NET et des bibliothèques audio du jeu (BASS et BASSmix)…
 gui.bundle_missing=Absent à côté de LazerASIO.exe : {0}. Extrayez le ZIP complet, dossier managed compris ; rien n’a été injecté.
 gui.hint_bridge_load=0x80131509 : le runtime .NET du jeu n’a pas pu charger managed\Asio.ManagedBridge.dll. Vérifiez que le dossier managed est complet et de la même version, puis redémarrez le jeu avant de réessayer.
 gui.hint_debug_log=Pour connaître la cause dans le jeu, activez le journal de débogage dans Avancé, redémarrez le jeu et rattachez ; asio_hook.log sera écrit à côté de l’outil.

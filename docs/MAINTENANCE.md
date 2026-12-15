@@ -2,6 +2,14 @@
 
 The community review of v1.1.0 identified real portability, testing and maintenance costs. This record distinguishes implemented fixes from changes that need a protocol design or external authorization.
 
+## First attachment after a reboot
+
+The reported log ends after FMOD selected the device and printed its software buffer duration. The old backend used the same stdout message for every failure before DLL confirmation. It did not identify the failing operation or the elapsed time. A cold-start timing issue is plausible. That log alone cannot distinguish a timeout, a changing module list, a client exit or a DLL that failed to load.
+
+The watcher now waits for both BASS and BASSmix alongside the existing CLR checks before starting the backend. A client still loading its audio libraries remains eligible for the next poll. The backend makes a single attachment attempt. If the module list changes during observation (`ERROR_BAD_LENGTH`), it reads a fresh snapshot up to twice more, 20 ms apart. A full path match and the live adapter and contract checks remain required. Live confirmation can take up to 25 s within the previous combined 55 s budget. The adapter still gets up to 45 s.
+
+For a cold-start check, reboot Windows, start the tool and game in the order used when the failure occurred, and keep both `attach-<client-pid>-<timestamp>` logs. Repeat after restarting the game without rebooting. Compare `confirm_ms` and `snapshots` on success. Only `[ASIO_READY]` signals readiness. On failure, inspect `phase`, `client`, `elapsed_ms` and `win32` in stderr. A value of `n/a` means the operation supplied no Windows error code. The Activity panel prefers stderr, falls back to stdout and shows only new managed and hook log content. These software checks cannot establish the outcome on a particular PC after a reboot.
+
 ## v1.3.0: single window entry
 
 - `LazerASIO.exe` replaces `config.exe`, `osu!asio_sound.exe`, `osu!asio_sound (select osu exename).exe`, `AsioDeviceCheck.exe`, `Start-ASIO.cmd`, `Change-Language.cmd`, `Test-ASIO-Device.cmd` and `managed/Start-Standalone.ps1`/`Localization.ps1`. The package exporter removes those names from an older package folder. Their sources were removed from the tree in v1.3.0 and remain in history.

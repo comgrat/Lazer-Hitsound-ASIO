@@ -36,7 +36,9 @@ backend.adapter_failed=[ASIO attach] 受控配接器尚未就緒，error={0}。�
 backend.ready=[ASIO attach] PID={0} 已就緒：原生鉤子與執行階段音量配接器均已安裝。
 backend.logger_failed=[ASIO log] 無法初始化背景診斷佇列。
 backend.disabled=[FMOD] ASIO 後端已停用；原生備援：{0}
-backend.inject_failed=DLL 注入失敗。
+backend.inject_failed=無法確認遊戲已載入 ASIO 音訊 DLL。
+backend.attach_timeout=等待 ASIO 音訊 DLL 載入逾時。
+backend.client_exited=遊戲在 ASIO 附加完成前已結束。
 backend.create_failed=無法建立 FMOD 系統：{0}
 backend.asio_failed=ASIO 設定失敗：{0}
 backend.stereo_failed=立體聲輸出設定失敗：{0}
@@ -176,7 +178,7 @@ gui.tray_volume_down=音量 −5
 gui.status_waiting_auto=等待 osu!lazer
 gui.status_incomplete=工具資料夾不完整
 gui.watch_auto=獨立ASIO工具已啟動，正在等待 osu!lazer（依遊戲檔案辨識，與EXE名稱無關）。請照常啟動遊戲。
-gui.runtime_wait=找到用戶端：PID={0}；{1}。等待其 .NET 執行階段啟動完成後再附加…
+gui.runtime_wait=找到用戶端 PID={0}（{1}），正在等待遊戲載入 .NET 和音訊元件（BASS、BASSmix）…
 gui.bundle_missing=LazerASIO.exe 旁缺少：{0}。請完整解壓縮發佈ZIP（包括 managed 資料夾）；未進行任何注入。
 gui.hint_bridge_load=0x80131509：遊戲的 .NET 執行階段無法載入 managed\Asio.ManagedBridge.dll。請確認 managed 資料夾完整且來自同一發佈版本，然後重新啟動遊戲再試。
 gui.hint_debug_log=如需遊戲內的具體原因，請在「進階設定」開啟 Debug 記錄，重新啟動遊戲後再次附加；屆時工具旁會產生 asio_hook.log。

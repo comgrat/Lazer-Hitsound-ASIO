@@ -37,7 +37,9 @@ backend.adapter_failed=[ASIO attach] 托管适配未就绪，错误={0}。保留
 backend.ready=[ASIO attach] PID={0}已就绪：原生Hook和运行时音量适配均已安装。
 backend.logger_failed=[ASIO log] 后台诊断队列初始化失败。
 backend.disabled=[FMOD] ASIO后端已停用并回退原生输出：{0}
-backend.inject_failed=DLL注入失败。
+backend.inject_failed=未能确认游戏已加载 ASIO 音频 DLL。
+backend.attach_timeout=等待 ASIO 音频 DLL 加载超时。
+backend.client_exited=游戏在 ASIO 附加完成前已退出。
 backend.create_failed=创建FMOD系统失败：{0}
 backend.asio_failed=ASIO配置失败：{0}
 backend.stereo_failed=立体声输出配置失败：{0}
@@ -177,7 +179,7 @@ gui.tray_volume_down=音量 −5
 gui.status_waiting_auto=等待 osu!lazer
 gui.status_incomplete=工具文件夹不完整
 gui.watch_auto=独立ASIO工具已启动，正在等待 osu!lazer（按游戏文件识别，与EXE名称无关）。请照常启动游戏。
-gui.runtime_wait=发现客户端：PID={0}；{1}。等待其 .NET 运行时启动完成后再附加…
+gui.runtime_wait=发现客户端 PID={0}（{1}），正在等待游戏加载 .NET 和音频组件（BASS、BASSmix）…
 gui.bundle_missing=LazerASIO.exe 旁缺少：{0}。请完整解压发布ZIP（包括 managed 文件夹）；未进行任何注入。
 gui.hint_bridge_load=0x80131509：游戏的 .NET 运行时无法加载 managed\Asio.ManagedBridge.dll。请确认 managed 文件夹完整且来自同一发布版本，然后重启游戏再试。
 gui.hint_debug_log=如需游戏内的具体原因，请在「高级设置」打开 Debug 日志，重启游戏后再次附加；届时工具旁会生成 asio_hook.log。

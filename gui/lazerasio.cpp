@@ -740,9 +740,9 @@ float App::drawStatus(float x, float y, float w)
     if (watcher_.active()) {
         if (gui.button(id("watch-stop"), button, T("gui.stop"), ButtonKind::Danger, true, icon::stop)) stopWatching();
     } else if (gui.button(id("watch-start"), button, T("gui.start"), ButtonKind::Primary, true, icon::play)) startWatching();
-    if (watch_.phase == WatchPhase::Failed && !watch_.stderrLog.empty() &&
+    if (watch_.phase == WatchPhase::Failed && !watch_.failureLog.empty() &&
         gui.button(id("watch-log"), {button.x - 132, button.y, 120, 44}, T("gui.view_log"), ButtonKind::Ghost, true, icon::document))
-        ShellExecuteW(hwnd, L"open", watch_.stderrLog.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        ShellExecuteW(hwnd, L"open", watch_.failureLog.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     return h;
 }
 

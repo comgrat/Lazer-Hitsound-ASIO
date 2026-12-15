@@ -695,6 +695,27 @@ static void recoveryHandshake() {
     check(activeChannels()==0,"shutdown stops recovered loop");
 }
 
+static void coldStartup() {
+    section("bounded cold startup and attachment evidence");
+    check(adapterWaitMs(0) == 45000 && adapterWaitMs(10000) == 45000, "fast confirmation preserves the adapter timeout");
+    check(adapterWaitMs(12000) == 43000 && adapterWaitMs(liveConfirmationMs) == 30000,
+        "slow confirmation shares the same 55 s startup budget");
+    check(!adapterWaitMs(55000) && !adapterWaitMs(60000), "expired startup budget never underflows");
+    auto line = attachDiagnostic({"snapshot", ERROR_BAD_LENGTH, 3}, 42, WAIT_TIMEOUT, 72);
+    check(line.find("[ASIO attach] phase=snapshot client_pid=42 backend_pid=") == 0 &&
+          line.find("client=running elapsed_ms=72 snapshots=3 win32=" + std::to_string(ERROR_BAD_LENGTH)) != std::string::npos,
+          "failed observation retains both process identities, stage, timing and Windows error");
+    line = attachDiagnostic({"timeout"}, 42, WAIT_TIMEOUT, liveConfirmationMs);
+    check(line.find("win32=n/a") != std::string::npos && line.find(ui::text("backend.attach_timeout")) != std::string::npos,
+          "a timeout cannot report a stale Windows error");
+    line = attachDiagnostic({"unconfirmed"}, 42, WAIT_OBJECT_0, 4);
+    check(line.find("client=exited") != std::string::npos && line.find(ui::text("backend.client_exited")) != std::string::npos,
+          "client exit is distinguished from a running client");
+    line = attachDiagnostic({nullptr, ERROR_SUCCESS, 2}, 42, WAIT_TIMEOUT, 12000);
+    check(line.find("confirm_ms=12000 snapshots=2") != std::string::npos && line.find("[ASIO_READY]") == std::string::npos,
+          "a slow successful confirmation is recorded without declaring the adapter ready");
+}
+
 static void recoveryReloadFailure() {
     section("failed sample reload keeps recovery silent and permanently fails closed");
     System system;Worker worker;
@@ -721,7 +742,7 @@ int wmain(int argc, wchar_t **argv) {
         artifacts.find(L"..") != std::wstring::npos) return 2;
     printf("OutputRegression: real FMOD NOSOUND; production main never invoked; no acoustic/device validation\n");
     try {
-        parser(); helpersAndVolume(); naturallyFinishedHelpers(); watching(); controlChannel();
+        coldStartup(); parser(); helpersAndVolume(); naturallyFinishedHelpers(); watching(); controlChannel();
         workerFinishAndLateEvents(); missingAndLateOneShotsAreNotReplayed(); removedLatePlay(); reusedGenerationLatePlay();
         idleWakeHeartbeat(); loopVoiceLoss(); loopHistoryLimit(); failingBackend(); recoveryHandshake(); recoveryReloadFailure();
     } catch (const std::exception &error) {

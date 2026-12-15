@@ -7,6 +7,7 @@
 #include <vector>
 #include <unordered_map>
 #include <atomic>
+#include <algorithm>
 
 #include <windows.h>
 #include <winuser.h>
@@ -17,6 +18,7 @@
 #include "sharepool.h"
 #include "routing.h"
 #include "audio_lease.h"
+#include "audio_startup.h"
 #include "live_attach.h"
 #include "settings.h"
 #include "async_text_log.h"
@@ -858,54 +860,92 @@ static BOOL WINAPI consoleControl(DWORD type)
     return TRUE;
 }
 
-static bool DllInject(HANDLE hProcess, const wchar_t *dllname)
+// Share the original 10 s + 45 s live startup budget. A slow first load can
+// borrow up to 15 s while leaving at least 30 s for normal adapter startup.
+static constexpr DWORD liveStartupMs = 55000;
+static constexpr DWORD liveConfirmationMs = liveStartupMs - 30000;
+static DWORD adapterWaitMs(ULONGLONG elapsedMs)
+{
+    if (elapsedMs >= liveStartupMs) return 0;
+    return (std::min)(45000UL, DWORD(liveStartupMs - elapsedMs));
+}
+
+struct AttachResult {
+    const char *phase = nullptr; // null only after the expected DLL was confirmed
+    DWORD error = ERROR_SUCCESS;
+    unsigned snapshots = 0;
+};
+
+static std::string attachDiagnostic(const AttachResult &result, DWORD pid, DWORD client, ULONGLONG elapsed)
+{
+    char fields[224];
+    if (!result.phase) {
+        snprintf(fields, sizeof(fields), "[ASIO attach] client_pid=%lu backend_pid=%lu confirm_ms=%llu snapshots=%u",
+                 pid, GetCurrentProcessId(), elapsed, result.snapshots);
+        return fields;
+    }
+    const char *state = client == WAIT_OBJECT_0 ? "exited" : client == WAIT_TIMEOUT ? "running" : "unknown";
+    const char *message = client == WAIT_OBJECT_0 ? "backend.client_exited" :
+                          !strcmp(result.phase, "timeout") ? "backend.attach_timeout" : "backend.inject_failed";
+    snprintf(fields, sizeof(fields), "[ASIO attach] phase=%s client_pid=%lu backend_pid=%lu client=%s elapsed_ms=%llu snapshots=%u win32=%s ",
+             result.phase, pid, GetCurrentProcessId(), state, elapsed, result.snapshots,
+             result.error ? std::to_string(result.error).c_str() : "n/a");
+    return fields + ui::text(message);
+}
+
+static AttachResult DllInject(HANDLE hProcess, const wchar_t *dllname, DWORD timeoutMs)
 {
     HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
     if (kernel32 == 0)
-        return 0;
+        return {"runtime", GetLastError()};
 
     LPTHREAD_START_ROUTINE loadLibrary = (LPTHREAD_START_ROUTINE)GetProcAddress(kernel32, "LoadLibraryW");
     if (loadLibrary == 0)
-        return 0;
+        return {"loader", GetLastError()};
 
     SIZE_T dllNameLen = (wcslen(dllname) + 1) * sizeof(wchar_t);
     LPVOID remoteAddress = VirtualAllocEx(hProcess, NULL, dllNameLen, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (remoteAddress == 0)
-        return 0;
+        return {"allocate", GetLastError()};
 
     SIZE_T bytesWritten = 0;
     if (!WriteProcessMemory(hProcess, remoteAddress, (void *)dllname, dllNameLen, &bytesWritten))
     {
+        const DWORD error = GetLastError();
         VirtualFreeEx(hProcess, remoteAddress, 0, MEM_RELEASE);
-        return 0;
+        return {"path", error};
     }
 
     HANDLE thread = CreateRemoteThread(hProcess, NULL, 0, loadLibrary, remoteAddress, 0, NULL);
     if (thread == 0)
     {
+        const DWORD error = GetLastError();
         VirtualFreeEx(hProcess, remoteAddress, 0, MEM_RELEASE);
-        return 0;
+        return {"start", error};
     }
 
-    if (WaitForSingleObject(thread, 10000) != WAIT_OBJECT_0) {
+    const DWORD wait = WaitForSingleObject(thread, timeoutMs);
+    if (wait != WAIT_OBJECT_0) {
+        const DWORD error = wait == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
         // The target may still be reading this buffer. Do not free it early.
         CloseHandle(thread);
-        return false;
+        return {wait == WAIT_TIMEOUT ? "timeout" : "wait", error};
     }
 
     CloseHandle(thread);
     VirtualFreeEx(hProcess, remoteAddress, 0, MEM_RELEASE);
     // Remote thread exit codes are only 32-bit; enumerate the actual x64
     // module instead of treating a truncated HMODULE as a successful result.
-    HANDLE modules = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetProcessId(hProcess));
-    if (modules == INVALID_HANDLE_VALUE) return false;
-    MODULEENTRY32W module = {}; module.dwSize = sizeof(module);
-    bool loaded = false;
-    if (Module32FirstW(modules, &module)) do {
-        if (!_wcsicmp(module.szExePath, dllname)) { loaded = true; break; }
-    } while (Module32NextW(modules, &module));
-    CloseHandle(modules);
-    return loaded;
+    const DWORD pid = GetProcessId(hProcess);
+    if (!pid) return {"client", GetLastError()};
+    asio::ClientAudioModules modules;
+    unsigned snapshots = 0;
+    const DWORD error = asio::audioModuleSnapshot(modules, [&](auto &state) {
+        ++snapshots;
+        return asio::readAudioModules(pid, dllname, state);
+    });
+    if (error) return {"snapshot", error, snapshots};
+    return {modules.hook ? nullptr : "unconfirmed", ERROR_SUCCESS, snapshots};
 }
 
 static DWORD getPID(LPCSTR ProcessName)
@@ -1106,25 +1146,26 @@ int main(int argc, char *argv[])
         fprintf(stderr,"%s\n",ui::text("backend.session_failed").c_str());
         CloseHandle(hProcess); closeBackend(); return 1;
     }
-    wchar_t executable[MAX_PATH];
-    DWORD length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
-    if (!length || length >= MAX_PATH) { CloseHandle(hProcess); closeBackend(); return 1; }
-    std::wstring dllPath = executable;
-    dllPath.resize(dllPath.find_last_of(L'\\') + 1);
-    dllPath += L"osu!asio_sound.dll";
-
-    if (!DllInject(hProcess, dllPath.c_str()))
+    const std::wstring dllPath = directory + L"osu!asio_sound.dll";
+    const ULONGLONG attachStart = GetTickCount64();
+    // The verification record has a fixed-size path field. Never accept a
+    // truncated path, even when the executable directory itself fits.
+    const auto result = dllPath.size() >= MAX_PATH ? AttachResult{"path", ERROR_FILENAME_EXCED_RANGE}
+                                                  : DllInject(hProcess, dllPath.c_str(), liveAttach ? liveConfirmationMs : 10000);
+    const ULONGLONG elapsed = GetTickCount64() - attachStart;
+    if (result.phase || liveAttach)
+        fprintf(result.phase ? stderr : stdout, "%s\n", attachDiagnostic(result, PID, WaitForSingleObject(hProcess, 0), elapsed).c_str());
+    if (result.phase)
     {
-        puts(ui::text("backend.inject_failed").c_str());
         CloseHandle(hProcess); closeBackend();
         return 1;
     }
 
     if (liveAttach) {
-        DWORD deadline = GetTickCount() + 45000;
+        const ULONGLONG deadline = attachStart + elapsed + adapterWaitMs(elapsed);
         while (InterlockedCompareExchange(&live.state->status, 0, 0) >= 0 &&
                InterlockedCompareExchange(&live.state->status, 0, 0) < 2 &&
-               LONG(deadline - GetTickCount()) > 0 && WaitForSingleObject(hProcess, 0) == WAIT_TIMEOUT) {
+               GetTickCount64() < deadline && WaitForSingleObject(hProcess, 0) == WAIT_TIMEOUT) {
             InterlockedExchange(&MyPool->heartbeat, LONG(GetTickCount()));
             Sleep(10);
         }

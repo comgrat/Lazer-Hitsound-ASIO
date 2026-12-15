@@ -37,7 +37,9 @@ backend.adapter_failed=[ASIO attach] Managed adapter is not ready, error={0}. Na
 backend.ready=[ASIO attach] PID={0} is ready: native hook and runtime volume adapter installed.
 backend.logger_failed=[ASIO log] Could not initialize the background diagnostic queue.
 backend.disabled=[FMOD] ASIO backend disabled; native fallback: {0}
-backend.inject_failed=DLL injection failed.
+backend.inject_failed=Could not confirm that the game loaded the ASIO audio DLL.
+backend.attach_timeout=Timed out waiting for the ASIO audio DLL to load.
+backend.client_exited=The game exited before ASIO could finish attaching.
 backend.create_failed=Could not create the FMOD system: {0}
 backend.asio_failed=ASIO configuration failed: {0}
 backend.stereo_failed=Stereo output configuration failed: {0}
@@ -177,7 +179,7 @@ gui.tray_volume_down=Volume −5
 gui.status_waiting_auto=Waiting for osu!lazer
 gui.status_incomplete=Tool folder incomplete
 gui.watch_auto=Standalone ASIO tool started. Waiting for osu!lazer, recognized by its game files under any executable name. Start your game as usual.
-gui.runtime_wait=Client found: PID={0}; {1}. Waiting for its .NET runtime to finish starting before attaching…
+gui.runtime_wait=Found client PID={0} ({1}). Waiting for the game to load .NET and its audio libraries (BASS and BASSmix)…
 gui.bundle_missing=Missing next to LazerASIO.exe: {0}. Extract the complete release ZIP, including the managed folder; nothing was injected.
 gui.hint_bridge_load=0x80131509: the game's .NET runtime could not load managed\Asio.ManagedBridge.dll. Check that the managed folder is complete and from the same release, then restart the game before trying again.
 gui.hint_debug_log=For the in-game cause, turn on Debug log under Advanced, restart the game and attach again; asio_hook.log is then written beside the tool.

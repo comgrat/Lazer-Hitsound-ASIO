@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <TlHelp32.h>
 #include <string>
+#include <sstream>
 #include <vector>
 #include <set>
 #include <unordered_map>
@@ -14,6 +15,7 @@
 #include <functional>
 #include <algorithm>
 #include "../settings.h"
+#include "../audio_startup.h"
 #include "../i18n.h"
 #include "app_config.h"
 
@@ -38,7 +40,7 @@ struct WatchSnapshot {
     WatchPhase phase = WatchPhase::Stopped;
     ContractKind contract = ContractKind::None;
     DWORD pid = 0;
-    std::wstring gamePath, stderrLog;
+    std::wstring gamePath, failureLog;
     int exitCode = 0;
     bool backendRunning = false;
     asio::Settings running;      // config.ini as read when the backend started
@@ -47,6 +49,87 @@ struct WatchSnapshot {
 };
 
 inline std::string wideToUtf8(const std::wstring &text) { return asio::utf8Path(text); }
+
+// Both the per-PID managed log and the shared hook log are append-only. A PID
+// can be reused, so an existing file alone says nothing about this attempt.
+inline LONGLONG logSize(const std::wstring &file)
+{
+    WIN32_FILE_ATTRIBUTE_DATA data = {};
+    if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &data))
+        return GetLastError() == ERROR_FILE_NOT_FOUND ? 0 : -1;
+    LARGE_INTEGER size;
+    size.LowPart = data.nFileSizeLow; size.HighPart = data.nFileSizeHigh;
+    return size.QuadPart;
+}
+
+inline std::vector<std::string> logTail(const std::wstring &file, size_t count, LONGLONG offset = 0)
+{
+    // Bound the read even when a prior session left a very large trace.
+    constexpr LONGLONG limit = 64 * 1024;
+    const LONGLONG end = logSize(file);
+    if (offset < 0 || end <= offset) return {};
+    LARGE_INTEGER start;
+    start.QuadPart = (std::max)(offset, end - limit);
+    HANDLE input = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (input == INVALID_HANDLE_VALUE) return {};
+    std::string text(size_t(end - start.QuadPart), '\0');
+    DWORD got = 0;
+    bool ok = SetFilePointerEx(input, start, nullptr, FILE_BEGIN) && ReadFile(input, text.data(), DWORD(text.size()), &got, nullptr);
+    CloseHandle(input);
+    if (!ok) return {};
+    text.resize(got);
+    if (start.QuadPart > offset) {
+        const size_t newline = text.find('\n');
+        if (newline == std::string::npos) return {};
+        text.erase(0, newline + 1); // May have started mid-line or mid-character.
+    } else if (text.compare(0, 3, "\xef\xbb\xbf") == 0) text.erase(0, 3);
+    std::vector<std::string> lines;
+    std::istringstream stream(text);
+    for (std::string line; std::getline(stream, line); ) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.find_first_not_of(" \t") == std::string::npos || line.find('\0') != std::string::npos) continue;
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, line.data(), int(line.size()), nullptr, 0)) lines.push_back(line);
+    }
+    if (lines.size() > count) lines.erase(lines.begin(), lines.end() - count);
+    return lines;
+}
+
+struct FailureReport {
+    std::wstring path;
+    std::vector<std::string> details;
+};
+
+struct AttachmentLogs {
+    std::wstring stdoutPath, stderrPath, managedPath, hookPath;
+    LONGLONG managedStart = logSize(managedPath), hookStart = logSize(hookPath);
+
+    FailureReport failure(bool debug) const
+    {
+        FailureReport report;
+        report.details = logTail(stderrPath, 8);
+        // The watcher already mirrored stdout into Activity as it arrived.
+        if (!report.details.empty()) report.path = stderrPath;
+        else if (!logTail(stdoutPath, 1).empty()) report.path = stdoutPath;
+
+        bool adapterFailure = false, bridgeLoad = false;
+        for (const auto &line : report.details) {
+            // Only the adapter emits an HRESULT. Earlier startup failures
+            // cannot be diagnosed by turning on in-game logging.
+            if (line.rfind("[ASIO attach]", 0) != 0 || line.find("phase=") != std::string::npos ||
+                line.find("0x") == std::string::npos) continue;
+            adapterFailure = true;
+            bridgeLoad |= line.find("0x80131509") != std::string::npos;
+        }
+        const auto managed = logTail(managedPath, 8, managedStart);
+        const auto hook = logTail(hookPath, 6, hookStart);
+        for (const auto &line : managed) report.details.push_back("[managed] " + line);
+        for (const auto &line : hook) report.details.push_back("[hook] " + line);
+        if (bridgeLoad) report.details.push_back(asio::i18n::text("gui.hint_bridge_load"));
+        else if (adapterFailure && !debug && managed.empty() && hook.empty()) report.details.push_back(asio::i18n::text("gui.hint_debug_log"));
+        return report;
+    }
+};
 
 inline std::string timestampText()
 {
@@ -233,48 +316,19 @@ private:
         return false;
     }
 
-    // Inject only after the client's .NET runtime is executing managed code:
-    // coreclr.dll and the JIT are loaded and the process is a few seconds old.
+    // Leave the candidate unclaimed and the ASIO device free while the
+    // client loads its runtime and audio libraries. The next poll is in 250 ms.
     static bool runtimeStarted(const Candidate &candidate)
     {
         FILETIME now;
         GetSystemTimeAsFileTime(&now);
         ULONGLONG current = (ULONGLONG(now.dwHighDateTime) << 32) | now.dwLowDateTime;
-        const ULONGLONG age = current > candidate.created ? current - candidate.created : 0; // 100 ns units
-        if (age < 20000000ULL) return false;
-        HANDLE modules = INVALID_HANDLE_VALUE;
-        for (int attempt = 0; attempt < 3 && modules == INVALID_HANDLE_VALUE; ++attempt) {
-            modules = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, candidate.pid);
-            if (modules == INVALID_HANDLE_VALUE && GetLastError() != ERROR_BAD_LENGTH) return false;
-        }
-        if (modules == INVALID_HANDLE_VALUE) return false;
-        bool coreclr = false, jit = false;
-        MODULEENTRY32W module = {}; module.dwSize = sizeof(module);
-        for (BOOL more = Module32FirstW(modules, &module); more; more = Module32NextW(modules, &module)) {
-            coreclr |= _wcsicmp(module.szModule, L"coreclr.dll") == 0;
-            jit |= _wcsicmp(module.szModule, L"clrjit.dll") == 0;
-        }
-        CloseHandle(modules);
-        // A fully precompiled client might never load the JIT; give it 8 s.
-        return coreclr && (jit || age >= 80000000ULL);
-    }
-
-    std::vector<std::string> tail(const std::wstring &file, size_t count)
-    {
-        std::string text;
-        if (!asio::i18n::readUtf8(file, text)) return {};
-        std::vector<std::string> lines;
-        size_t start = 0;
-        while (start < text.size()) {
-            size_t end = text.find('\n', start);
-            if (end == std::string::npos) end = text.size();
-            std::string line = text.substr(start, end - start);
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (!line.empty()) lines.push_back(line);
-            start = end + 1;
-        }
-        if (lines.size() > count) lines.erase(lines.begin(), lines.end() - count);
-        return lines;
+        const ULONGLONG ageMs = current > candidate.created ? (current - candidate.created) / 10000 : 0;
+        if (ageMs < 2000) return false;
+        asio::ClientAudioModules modules;
+        return asio::audioModuleSnapshot(modules, [&](auto &state) {
+            return asio::readAudioModules(candidate.pid, nullptr, state);
+        }) == ERROR_SUCCESS && modules.ready(ageMs);
     }
 
     void attach(const Candidate &game)
@@ -289,7 +343,7 @@ private:
         if (haveRunning && running.contractMode != 1) haveRunning = updateAudioSettings(running, [](asio::Settings &) {});
         publish([&](WatchSnapshot &s) {
             s.phase = WatchPhase::Attaching; s.pid = game.pid; s.gamePath = game.path; s.contract = ContractKind::None;
-            s.exitCode = 0; s.backendRunning = true; s.running = running; s.haveRunning = haveRunning; s.deviceLine.clear();
+            s.exitCode = 0; s.backendRunning = true; s.running = running; s.haveRunning = haveRunning; s.deviceLine.clear(); s.failureLog.clear();
         });
 
         const std::wstring logs = asio::executableSibling(L"logs");
@@ -299,6 +353,8 @@ private:
         swprintf(stamp, 64, L"%lu-%04u%02u%02u-%02u%02u%02u-%03u", game.pid, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
         const std::wstring stdoutPath = logs + L"\\attach-" + stamp + L".stdout.log";
         const std::wstring stderrPath = logs + L"\\attach-" + stamp + L".stderr.log";
+        AttachmentLogs attempt{stdoutPath, stderrPath, logs + L"\\managed-" + std::to_wstring(game.pid) + L".log",
+                               asio::executableSibling(L"asio_hook.log")};
 
         SECURITY_ATTRIBUTES inherit = {sizeof(inherit), nullptr, TRUE};
         const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -325,7 +381,7 @@ private:
         if (!started) {
             if (controlWrite) CloseHandle(controlWrite);
             if (reader != INVALID_HANDLE_VALUE) CloseHandle(reader);
-            publish([&](WatchSnapshot &s) { s.phase = WatchPhase::Failed; s.exitCode = -1; s.backendRunning = false; s.stderrLog = stderrPath; });
+            publish([&](WatchSnapshot &s) { s.phase = WatchPhase::Failed; s.exitCode = -1; s.backendRunning = false; });
             return;
         }
         CloseHandle(child.hThread);
@@ -379,17 +435,12 @@ private:
             return;
         }
         if (exitCode != 0 || !ready) {
-            log(ui::text("watcher.attach_failed", {std::to_string(exitCode), wideToUtf8(stderrPath)}));
-            bool bridgeLoad = false;
-            for (auto &line : tail(stderrPath, 8)) { bridgeLoad |= line.find("0x80131509") != std::string::npos; log(line); }
-            // The hook and bridge write their own causes inside the game process.
-            const std::wstring managedLog = logs + L"\\managed-" + std::to_wstring(game.pid) + L".log";
-            for (auto &line : tail(managedLog, 8)) log("[managed] " + line);
-            for (auto &line : tail(asio::executableSibling(L"asio_hook.log"), 6)) log("[hook] " + line);
-            if (bridgeLoad) log(ui::text("gui.hint_bridge_load"));
-            if (GetFileAttributesW(managedLog.c_str()) == INVALID_FILE_ATTRIBUTES) log(ui::text("gui.hint_debug_log"));
+            const auto report = attempt.failure(haveRunning && running.debug);
+            log(report.path.empty() ? ui::text("gui.status_failed_detail", {std::to_string(exitCode)})
+                                    : ui::text("watcher.attach_failed", {std::to_string(exitCode), wideToUtf8(report.path)}));
+            for (const auto &line : report.details) log(line);
             result_ = 1;
-            publish([&](WatchSnapshot &s) { s.phase = WatchPhase::Failed; s.exitCode = int(exitCode); s.backendRunning = false; s.stderrLog = stderrPath; });
+            publish([&](WatchSnapshot &s) { s.phase = WatchPhase::Failed; s.exitCode = int(exitCode); s.backendRunning = false; s.failureLog = report.path; });
         } else {
             log(ui::text("watcher.released"));
             publish([&](WatchSnapshot &s) { s.phase = WatchPhase::Released; s.exitCode = 0; s.backendRunning = false; });
